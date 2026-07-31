@@ -69,6 +69,44 @@ instructions until it's present.
    uses VRAM and may contend with a loaded model) and **dtype**.
 6. **Merge.** Progress shows in the tab and the shared queue panel.
 
+### Delta slots
+
+Some methods take a *difference* rather than a model — `add_difference`'s second
+slot, or the `extract_*` methods' `base`. Those slots are labelled **(delta)** and
+offer two modes:
+
+- **B − C — build the difference** (default): pick two ordinary models and the
+  difference is built inline, so the classic `a + alpha * (b − c)` is a single
+  run with no intermediate file.
+- **delta file**: pick a difference you already saved from a `subtract` run.
+
+`subtract` itself is available as a method when you *do* want the difference on
+disk — its output is a building block, not a loadable checkpoint, and the tab
+says so.
+
+## Align Keys (make two layouts mergeable)
+
+The same architecture gets published under different tensor key names — one
+release ships `net.blocks.0…`, the next ships `model.diffusion_model.blocks.0…`.
+sd-mecha reads those as two unrelated model configs and can't merge them.
+
+The **Align Keys** tab rewrites one model's keys to match another's:
+
+1. Pick the **folder**, the **model to rewrite**, and a **reference** model that
+   already has the layout you want.
+2. Name the **output** and hit **Align**.
+
+The output has the reference's key names and the rewritten model's weights —
+tensors are copied verbatim, so dtype, values, and file metadata are untouched.
+Then merge the aligned file with the reference as usual.
+
+The mapping is derived from the two files, not from a table of known conventions,
+so it handles layouts nobody has catalogued. It's only accepted when stripping a
+leading prefix from each side makes the two key sets **exactly** equal, giving a
+one-to-one rename onto the reference's own names; anything less is reported rather
+than guessed at. Shapes are checked too, so two models that merely happen to share
+key names are rejected as different architectures.
+
 ## LoRA Merge (bake adapters into a model)
 
 A second **LoRA Merge** tab bakes one or more low-rank adapters into a base model:
@@ -99,13 +137,15 @@ installed.
 
 ## Limitations
 
-- **Flat, single-step merges.** Some methods expect a *delta*-space input (e.g.
-  `add_difference`'s second model is the difference of two models, normally
-  produced by `subtract`). This extension's one-shot UI can't compose those
-  intermediate recipes, so delta-requiring methods may error. The common merges
-  (`weighted_sum`, `slerp`, `n_average`, `geometric_sum`, …) work directly.
-  Recipe chaining is out of scope by design — it's what keeps this extension
-  small and maintenance-free.
+- **Flat, single-step merges.** Delta slots are the one composition the UI does
+  (see *Delta slots* above). Beyond that, recipes don't chain: you can't feed one
+  method's output into another without merging it to a file first. That's out of
+  scope by design — it's what keeps this extension small and maintenance-free.
+- **Inputs must share a key layout.** sd-mecha can't merge two files whose key
+  names differ, so the Merge tab rejects that combination up front from the file
+  headers rather than letting sd-mecha fail deep into the merge. Fix it with the
+  **Align Keys** tab, then merge. (The **LoRA Merge** tab is unaffected — it
+  matches on flattened module paths, so it spans conventions already.)
 - Merge correctness, supported architectures, and method semantics are all
   sd-mecha's; this extension is a thin, generic bridge.
 

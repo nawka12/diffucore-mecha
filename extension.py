@@ -20,7 +20,12 @@ same machinery sd-mecha uses internally for every method:
 * ``MergeMethod.get_param_names() / get_input_types() / get_input_merge_spaces()
   / get_default_args() / get_return_type()``  (each returns a ``FunctionArgs``
   with ``.args`` / ``.vararg`` / ``.kwargs`` / ``.has_varargs()``)
-* ``sd_mecha.model(path)`` and ``sd_mecha.merge(recipe, output=...)``
+* ``sd_mecha.model(path, merge_space=...)`` and ``sd_mecha.merge(recipe, output=...)``
+
+The single exception is ``subtract``, the one merge method named by identifier
+here: a slot pinned to ``delta`` space can only be filled from ordinary model
+files by *building* the difference, and ``subtract`` is sd-mecha's canonical
+weight−weight→delta primitive (see :func:`_input_node`).
 
 A new *merge method* is just a function registered against that core, so it is
 introspectable with no code change here. Every introspection call is wrapped so
@@ -222,6 +227,45 @@ def _param_specs(m):
     return models, varargs, params
 
 
+def _slot_spaces(method, n: int) -> list[str]:
+    """The merge space to open each of ``n`` chosen files in, positionally.
+
+    A slot whose declared space is a single fixed non-``weight`` space — e.g.
+    ``add_difference``'s ``b: delta``, which the UI labels ``(delta)`` — has to be
+    fed a model *of that space*. ``sd_mecha.model`` defaults to ``weight``, and
+    opening a delta slot's file as a weight is what makes finalization reject the
+    recipe ("merge-space constraints are unsatisfiable").
+
+    Mirrors the slot order :func:`_param_specs` reports to the UI: the positional
+    model slots, then any varargs. Generic slots stay ``weight``.
+    """
+    names = method.get_param_names()
+    spaces = method.get_input_merge_spaces()
+    slots = [ms for ms in spaces.args if not _is_param_space(ms)]
+    vararg = spaces.vararg if names.has_varargs() else None
+    return [_space_label(slots[i] if i < len(slots) else vararg) or "weight"
+            for i in range(n)]
+
+
+def _input_node(entry, space):
+    """One model input: a file opened in its slot's merge space, or — when ``entry``
+    is an ``[a, b]`` pair — a difference built inline as ``subtract(a, b)``.
+
+    Building the delta inline is what lets a ``delta`` slot be filled from ordinary
+    model files in a single run (the classic ``a + alpha * (b - c)``) instead of
+    making the user extract a difference, save it, and start over. ``subtract`` is
+    the one merge method this file names by identifier: filling a delta slot from
+    weights needs *some* concrete op, and it is sd-mecha's canonical
+    weight−weight→delta primitive.
+    """
+    import sd_mecha
+    if isinstance(entry, (list, tuple)):
+        from sd_mecha.extensions import merge_methods
+        a, b = (sd_mecha.model(str(p)) for p in entry)
+        return merge_methods.resolve("subtract")(a, b)
+    return sd_mecha.model(str(entry), merge_space=space)
+
+
 def _describe(m):
     """Full JSON description of a method, or ``None`` if it isn't a user-facing
     merge — e.g. a getter that returns a non-model, or a building block that can't
@@ -319,7 +363,11 @@ def _run_merge(job, *, api, method_id, input_paths, raw_params,
 
     method = merge_methods.resolve(method_id)
     kwargs = _coerce_params(method, raw_params)
-    nodes = [sd_mecha.model(str(p)) for p in input_paths]
+    try:
+        slot_spaces = _slot_spaces(method, len(input_paths))
+    except Exception:
+        slot_spaces = ["weight"] * len(input_paths)
+    nodes = [_input_node(p, s) for p, s in zip(input_paths, slot_spaces)]
     recipe = method(*nodes, **kwargs)
 
     # sd_mecha.merge pins the output to "weight" by default; a delta-extraction
@@ -571,12 +619,113 @@ def _run_lora_merge(job, *, api, base_path, adapters, out_path, out_name, device
     return {"info": info, "output": out_name, "ext": NAME, "skipped": skipped}
 
 
+# ── key alignment (rename one model's keys to another's layout) ──────────────
+# The same architecture gets published under different key names — CircleStone's
+# Cosmos2 models ship as ``net.*`` in one release and ``model.diffusion_model.*``
+# in the next — and sd-mecha treats those as two unrelated model configs. Renaming
+# is derived from a *reference* model that already has the layout you want rather
+# than from a table of known conventions, so it works for any pair whose keys
+# differ only by a leading prefix, including ones nobody has seen yet.
+
+def _common_prefixes(keys) -> list[str]:
+    """Every leading dot-segment prefix shared by *all* ``keys``, longest first and
+    always including ``""``. The final segment is never eligible — a prefix has to
+    leave a leaf name behind."""
+    head = None
+    for k in keys:
+        parts = k.split(".")[:-1]
+        if head is None:
+            head = parts
+            continue
+        n = 0
+        while n < len(head) and n < len(parts) and head[n] == parts[n]:
+            n += 1
+        head = head[:n]
+        if not head:
+            break
+    head = head or []
+    return [".".join(head[:i]) + "." if i else "" for i in range(len(head), -1, -1)]
+
+
+def _align_map(src_keys, ref_keys) -> dict | None:
+    """``{src key: ref key}`` if swapping a common prefix makes the two key sets
+    identical, else ``None``.
+
+    Requiring *exact* set equality after the swap is what makes this safe: the
+    result is a bijection onto the reference's own key names, so an aligned file is
+    indistinguishable from one published in that layout. Anything less than a
+    perfect match is reported instead of guessed at.
+    """
+    for ps in _common_prefixes(src_keys):
+        stripped = {k[len(ps):]: k for k in src_keys}
+        if len(stripped) != len(src_keys):
+            continue  # prefix stripping collided two keys; try a shorter one
+        for pr in _common_prefixes(ref_keys):
+            target = {k[len(pr):]: k for k in ref_keys}
+            if len(target) == len(ref_keys) and set(stripped) == set(target):
+                return {src: target[tail] for tail, src in stripped.items()}
+    return None
+
+
+def _run_align(job, *, api, src_path, mapping, out_path, out_name):
+    """Rewrite ``src_path``'s keys through ``mapping`` and save. Tensors are copied
+    verbatim — same dtype, same values — so this is a pure rename."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    api.broadcast({"type": f"ext:{NAME}", "status": "running", "output": out_name})
+    tq = _job_tqdm(job, api)(total=len(mapping), desc="align")
+    out = {}
+    with safe_open(str(src_path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        for src_key, ref_key in mapping.items():
+            out[ref_key] = f.get_tensor(src_key)
+            tq.update(1)
+    tq.close()
+
+    save_file(out, str(out_path), metadata=meta)
+    api.broadcast({"type": f"ext:{NAME}", "status": "done", "output": out_name})
+    return {"info": f"aligned {len(mapping)} keys → {out_name}",
+            "output": out_name, "ext": NAME}
+
+
+# ── input compatibility pre-flight ───────────────────────────────────────────
+
+def _check_mergeable(paths):
+    """Reject inputs that share no tensor keys at all.
+
+    Two files can hold the same architecture under different key conventions —
+    ``net.blocks.0…`` vs ``model.diffusion_model.blocks.0…`` — and sd-mecha then
+    infers a different config per file and can't align them. It doesn't say so:
+    the config solver fails deep inside the merge with a bare node repr
+    (``KeyError: MergeRecipeNode(method=cast, …)``), and only after opening every
+    multi-GB input. Zero keys in common is unambiguous — no real merge has that —
+    so catch it up front from the safetensors headers alone and say what's wrong.
+    """
+    from safetensors import safe_open
+    seen = []
+    for p in paths:
+        with safe_open(str(p), framework="pt") as f:
+            seen.append((p.name, set(f.keys())))
+    for i, (n1, k1) in enumerate(seen):
+        for n2, k2 in seen[i + 1:]:
+            if k1 and k2 and not (k1 & k2):
+                raise HTTPException(400, (
+                    f"{n1} and {n2} share no tensor keys, so they can't be merged: "
+                    f"they store the same kind of model under different key names "
+                    f"(e.g. {sorted(k1)[0]} vs {sorted(k2)[0]}). Use the Align Keys "
+                    f"tab to rewrite one to the other's layout, then merge."
+                ))
+
+
 # ── request models ───────────────────────────────────────────────────────────
 
 class MergeRequest(BaseModel):
     method: str
     folder: str = "checkpoints"
-    models: list[str] = []
+    # One entry per model slot, in the order /methods reported them: a filename, or
+    # a ``[a, b]`` pair for a delta slot the user wants built from two models.
+    models: list[str | list[str]] = []
     params: dict = {}
     output: str = ""
     device: str = "cpu"
@@ -586,6 +735,13 @@ class MergeRequest(BaseModel):
 class LoraSpec(BaseModel):
     name: str
     strength: float = 1.0
+
+
+class AlignRequest(BaseModel):
+    folder: str = "checkpoints"
+    model: str = ""      # the file to rewrite
+    reference: str = ""  # the file whose key layout to adopt
+    output: str = ""
 
 
 class LoraMergeRequest(BaseModel):
@@ -684,10 +840,19 @@ def setup(api):
             raise HTTPException(400, f"unknown merge method: {req.method!r}")
 
         d = _models_dir(req.folder)
-        names = [n for n in req.models if n]
-        if not names:
+        input_paths = []
+        for entry in req.models:
+            if isinstance(entry, list):
+                pair = [n for n in entry if n]
+                if len(pair) != 2:
+                    raise HTTPException(400, "a difference slot needs two models")
+                input_paths.append([_resolve_input(d, n) for n in pair])
+            elif entry:
+                input_paths.append(_resolve_input(d, entry))
+        if not input_paths:
             raise HTTPException(400, "select at least one model to merge")
-        input_paths = [_resolve_input(d, n) for n in names]
+        _check_mergeable([p for e in input_paths
+                          for p in (e if isinstance(e, list) else [e])])
         out_path, out_name = _resolve_output(d, req.output)
         device = req.device if req.device in ("cpu", "cuda") else "cpu"
         dtype = req.dtype if req.dtype in _DTYPES else "fp16"
@@ -701,6 +866,49 @@ def setup(api):
 
         job_id = api.enqueue_job(f"mecha merge → {out_name}", run, kind="merge")
         return {"job": job_id, "output": out_name}
+
+    @router.post("/keys/align")
+    def align_keys(req: AlignRequest):
+        from safetensors import safe_open
+
+        d = _models_dir(req.folder)
+        src = _resolve_input(d, req.model)
+        ref = _resolve_input(d, req.reference)
+        if src == ref:
+            raise HTTPException(400, "pick two different models")
+
+        def header(p):
+            with safe_open(str(p), framework="pt") as f:
+                return list(f.keys()), {k: f.get_slice(k).get_shape() for k in f.keys()}
+
+        src_keys, src_shapes = header(src)
+        ref_keys, ref_shapes = header(ref)
+
+        mapping = _align_map(src_keys, ref_keys)
+        if mapping is None:
+            raise HTTPException(400, (
+                f"can't align {src.name} to {ref.name}: their keys still differ after "
+                f"stripping a common prefix (e.g. {sorted(src_keys)[0]} vs "
+                f"{sorted(ref_keys)[0]}). This step only renames keys — it can't "
+                f"convert between architectures."
+            ))
+        bad = [s for s, r in mapping.items() if src_shapes[s] != ref_shapes[r]]
+        if bad:
+            raise HTTPException(400, (
+                f"{src.name} and {ref.name} line up by name but {len(bad)} of "
+                f"{len(mapping)} tensors differ in shape (e.g. {bad[0]}: "
+                f"{src_shapes[bad[0]]} vs {ref_shapes[mapping[bad[0]]]}). They aren't "
+                f"the same architecture."
+            ))
+
+        out_path, out_name = _resolve_output(d, req.output)
+
+        def run(job):
+            return _run_align(job, api=api, src_path=src, mapping=mapping,
+                              out_path=out_path, out_name=out_name)
+
+        job_id = api.enqueue_job(f"align keys → {out_name}", run, kind="merge")
+        return {"job": job_id, "output": out_name, "keys": len(mapping)}
 
     def _loras_dir():
         return (api.root_dir / "models" / "loras").resolve()

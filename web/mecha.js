@@ -98,6 +98,47 @@
         return wrap;
       }
 
+      // A slot pinned to `delta` space (e.g. add_difference's `b`). It defaults to
+      // building the difference inline from two models — the backend nests it as
+      // subtract(B, C) — so the classic a + alpha*(b - c) is one run instead of an
+      // extract-save-merge round trip. The other mode takes a delta file saved by
+      // an earlier subtract run.
+      function deltaSlot(label) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText = 'margin:0 0 6px';
+        wrap.dataset.mode = 'diff';
+        const head = document.createElement('label');
+        head.style.cssText = 'display:flex;align-items:center;gap:8px;margin:0 0 6px';
+        head.innerHTML =
+          `<span style="min-width:120px;font-size:12px;color:var(--txt-2)">${esc(label)} <em style="color:var(--accent)">(delta)</em></span>` +
+          `<select class="mecha-delta-mode" style="flex:1">` +
+          `<option value="diff">B − C — build the difference</option>` +
+          `<option value="file">delta file — from an earlier subtract run</option>` +
+          `</select>`;
+        const inputs = document.createElement('div');
+        const draw = () => {
+          inputs.innerHTML = '';
+          inputs.appendChild(modelSelect('', ''));
+          if (wrap.dataset.mode === 'diff') inputs.appendChild(modelSelect('minus', ''));
+        };
+        head.querySelector('select').addEventListener('change', (e) => {
+          wrap.dataset.mode = e.target.value;
+          draw();
+        });
+        wrap.appendChild(head);
+        wrap.appendChild(inputs);
+        draw();
+        return wrap;
+      }
+
+      // Marks a node as one *slot* of the method — i.e. one entry of the `models`
+      // payload. A delta slot in `diff` mode holds two file pickers but is still a
+      // single slot, so the marker can't just be "a file picker".
+      function slotify(node) {
+        node.classList.add('mecha-slot');
+        return node;
+      }
+
       function renderMethod(id) {
         const slots = el.querySelector('#mecha-models');
         const ps = el.querySelector('#mecha-params');
@@ -125,7 +166,8 @@
         }
         if (outInput) outInput.placeholder = isDelta ? 'difference-model' : 'merged-model';
 
-        (spec.models || []).forEach((m) => slots.appendChild(modelSelect(m.name, m.space)));
+        (spec.models || []).forEach((m) => slots.appendChild(slotify(
+          m.space === 'delta' ? deltaSlot(m.name) : modelSelect(m.name, m.space))));
 
         // varargs methods (e.g. n_average) take an arbitrary number of models.
         if (spec.varargs) {
@@ -135,11 +177,11 @@
           addBtn.type = 'button';
           addBtn.className = 'btn small';
           addBtn.textContent = '+ add model';
-          addBtn.onclick = () => extra.appendChild(modelSelect(`model ${extra.children.length + 1}`, ''));
+          addBtn.onclick = () => extra.appendChild(slotify(modelSelect(`model ${extra.children.length + 1}`, '')));
           slots.appendChild(extra);
           slots.appendChild(addBtn);
-          extra.appendChild(modelSelect('model 1', ''));
-          extra.appendChild(modelSelect('model 2', ''));
+          extra.appendChild(slotify(modelSelect('model 1', '')));
+          extra.appendChild(slotify(modelSelect('model 2', '')));
         }
 
         (spec.params || []).forEach((p) => {
@@ -233,8 +275,20 @@
           const st = el.querySelector('#mecha-status');
           const method = methodSel.value;
           if (!method) { st.textContent = 'pick a method'; return; }
-          const models = Array.from(el.querySelectorAll('.mecha-model'))
-            .map((s) => s.value).filter(Boolean);
+          // One entry per slot, in render order: a filename, or a [b, c] pair for a
+          // delta slot set to build the difference.
+          const models = [];
+          let incomplete = false;
+          el.querySelectorAll('.mecha-slot').forEach((slot) => {
+            const picked = Array.from(slot.querySelectorAll('.mecha-model')).map((s) => s.value);
+            if (slot.dataset.mode === 'diff') {
+              if (picked[0] && picked[1]) models.push([picked[0], picked[1]]);
+              else if (picked[0] || picked[1]) incomplete = true;
+            } else if (picked[0]) {
+              models.push(picked[0]);
+            }
+          });
+          if (incomplete) { st.textContent = 'a difference slot needs both models'; return; }
           if (!models.length) { st.textContent = 'select at least one model'; return; }
           const params = {};
           el.querySelectorAll('.mecha-param').forEach((inp) => {
@@ -427,6 +481,134 @@
 
     unmount(el) {
       if (el._lbEs) { try { el._lbEs.close(); } catch (_) {} el._lbEs = null; }
+    },
+  });
+
+  // ── Align Keys tab ───────────────────────────────────────────────────────
+  // Rewrites one model's tensor key names to match another's, so two releases of
+  // the same architecture published under different layouts (`net.…` vs
+  // `model.diffusion_model.…`) become mergeable. Pure rename — the tensors are
+  // copied verbatim. Self-contained on the backend, like the LoRA tab.
+  window.DiffucoreExt.registerTab({
+    id: `${NAME}-align`,
+    title: 'Align Keys',
+    mount(el) {
+      el.innerHTML = `
+        <div style="max-width:720px">
+          <h2 style="font-family:var(--serif);font-weight:400;margin:0 0 4px">Align <em style="color:var(--accent)">keys</em></h2>
+          <p class="hint" style="margin:0 0 14px">Same architecture, different key names? Rewrite one model's keys
+            to match another's layout so they can be merged. Tensors are copied unchanged — only names differ.</p>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 10px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--txt-2)">folder
+              <select id="ak-folder">
+                <option value="checkpoints">checkpoints</option>
+                <option value="diffusion-models">diffusion-models</option>
+              </select>
+            </label>
+          </div>
+
+          <label style="display:flex;align-items:center;gap:8px;margin:0 0 6px">
+            <span style="min-width:150px;font-size:12px;color:var(--txt-2)">model to rewrite</span>
+            <select id="ak-model" style="flex:1"></select>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;margin:0 0 6px">
+            <span style="min-width:150px;font-size:12px;color:var(--txt-2)">match this layout</span>
+            <select id="ak-ref" style="flex:1"></select>
+          </label>
+          <p class="hint" style="margin:2px 0 12px">The output gets <em>the reference's</em> key names and
+            <em>the rewritten model's</em> weights.</p>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin:0 0 10px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--txt-2)">output
+              <input id="ak-output" type="text" placeholder="aligned-model" style="width:200px">
+            </label>
+          </div>
+
+          <div style="display:flex;align-items:center;gap:12px">
+            <button class="btn primary" id="ak-go">Align</button>
+            <span id="ak-status" class="hint"></span>
+          </div>
+          <div style="height:4px;background:var(--surface-2);border-radius:2px;margin-top:10px;overflow:hidden">
+            <div id="ak-bar" style="height:100%;width:0;background:var(--accent);transition:width .2s"></div>
+          </div>
+        </div>`;
+
+      let myJobId = null;
+      const $ = (s) => el.querySelector(s);
+
+      const es = new EventSource('/api/events');
+      el._akEs = es;
+      es.onmessage = (e) => {
+        let ev; try { ev = JSON.parse(e.data); } catch (_) { return; }
+        if (ev.job == null || ev.job !== myJobId) return;
+        const st = $('#ak-status'); const bar = $('#ak-bar');
+        if (ev.type === 'progress' && bar) {
+          bar.style.width = ev.total ? `${Math.round((ev.step / ev.total) * 100)}%` : '0%';
+          if (st) st.textContent = `aligning… ${ev.step}/${ev.total}`;
+        } else if (ev.type === 'done') {
+          if (st) st.textContent = ev.info || `done — saved ${ev.output || ''}`;
+          if (bar) bar.style.width = '100%';
+          myJobId = null; setBusy(false);
+          loadFiles().then(fill);
+        } else if (ev.type === 'error' || ev.type === 'cancelled') {
+          if (st) st.textContent = ev.type === 'cancelled' ? 'cancelled' : `error: ${ev.message || 'align failed'}`;
+          myJobId = null; setBusy(false);
+        }
+      };
+
+      function setBusy(b) {
+        const btn = $('#ak-go');
+        if (btn) { btn.disabled = b; btn.textContent = b ? 'Aligning…' : 'Align'; }
+      }
+
+      function fill() {
+        const list = FILES[$('#ak-folder').value] || [];
+        const opts = ['<option value="">— select —</option>']
+          .concat(list.map((f) => `<option value="${esc(f)}">${esc(f)}</option>`)).join('');
+        ['#ak-model', '#ak-ref'].forEach((sel) => {
+          const s = $(sel); const cur = s.value;
+          s.innerHTML = opts;
+          if (cur && list.includes(cur)) s.value = cur;
+        });
+      }
+
+      fill();
+      $('#ak-folder').addEventListener('change', fill);
+
+      $('#ak-go').addEventListener('click', async () => {
+        const st = $('#ak-status');
+        const model = $('#ak-model').value;
+        const reference = $('#ak-ref').value;
+        if (!model || !reference) { st.textContent = 'pick both models'; return; }
+        if (model === reference) { st.textContent = 'pick two different models'; return; }
+        const output = $('#ak-output').value.trim();
+        if (!output) { st.textContent = 'name the output'; return; }
+
+        setBusy(true);
+        $('#ak-bar').style.width = '0%';
+        st.textContent = 'queued…';
+        try {
+          const r = await fetch(`${API}/keys/align`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder: $('#ak-folder').value, model, reference, output }),
+          });
+          const d = await r.json();
+          if (!r.ok) throw new Error(d.detail || 'align failed');
+          myJobId = d.job;
+          st.textContent = `queued — rewriting ${d.keys} keys…`;
+        } catch (e) {
+          st.textContent = `error: ${e.message || e}`;
+          setBusy(false);
+        }
+      });
+
+      loadFiles().then(fill);
+    },
+
+    unmount(el) {
+      if (el._akEs) { try { el._akEs.close(); } catch (_) {} el._akEs = null; }
     },
   });
 
