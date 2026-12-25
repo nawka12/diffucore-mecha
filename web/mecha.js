@@ -39,6 +39,7 @@
   window.DiffucoreExt.registerTab({
     id: NAME,
     title: 'Merge',
+    icon: 'M6 3v4c0 5 6 5 6 9v5M18 3v4c0 5-6 5-6 9',
     mount(el) {
       el.innerHTML = `
         <div style="max-width:720px">
@@ -338,6 +339,7 @@
   window.DiffucoreExt.registerTab({
     id: `${NAME}-lora`,
     title: 'LoRA Merge',
+    icon: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',
     mount(el) {
       el.innerHTML = `
         <div style="max-width:720px">
@@ -492,6 +494,7 @@
   window.DiffucoreExt.registerTab({
     id: `${NAME}-align`,
     title: 'Align Keys',
+    icon: 'M5 4v16M9 7h10M9 12h6M9 17h10',
     mount(el) {
       el.innerHTML = `
         <div style="max-width:720px">
